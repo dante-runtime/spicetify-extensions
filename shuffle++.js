@@ -1,0 +1,352 @@
+// NAME: Shuffle++
+// DESCRIPTION: True shuffle that survives Spotify's rolling queue window.
+// Behaviour: shuffles the whole context once, then re-fills the ~80-track
+// player queue window from that permutation on every track change, so the
+// context tail (playlist order) never gets played.
+
+async function boot(attempt = 0) {
+  const ready =
+    Spicetify?.CosmosAsync && Spicetify?.Platform && Spicetify?.ContextMenu?.Item && Spicetify?.URI?.fromString;
+  if (!ready) {
+    if (attempt < 200) setTimeout(() => boot(attempt + 1), 300);
+    return;
+  }
+  try {
+    init();
+  } catch (e) {
+    window.__shuffleppError = String((e && (e.stack || e)) || e);
+    console.error("[sticky-shuffle] init failed", e);
+    if (attempt < 10) setTimeout(() => boot(attempt + 1), 800);
+  }
+}
+
+function init() {
+  window.__shufflepp = { start, stop, state, pushWindow, tryHydrate };
+
+  const WINDOW = 79; // client keeps ~80 next tracks; one slot is the current
+  const LOW = 40; // top up when the window drops below this
+  const STORE = "shufflepp:v1";
+  const log = (...a) => console.log("[shuffle++]", ...a);
+
+  let session = null; // { ctx, remaining: [uri], label, total }
+
+  /* ---------- helpers ---------- */
+
+  function fisher(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  function save() {
+    try {
+      Spicetify.LocalStorage.set(
+        STORE,
+        JSON.stringify(session ? { ...session, savedAt: Date.now() } : null),
+      );
+    } catch (e) {
+      log("save failed", e);
+    }
+  }
+
+  /* ---------- track fetchers ---------- */
+
+  async function fetchLikedTracks() {
+    const res = await Spicetify.Platform.LibraryAPI.getTracks({ limit: 9999999 });
+    return res.items.filter((t) => t.isPlayable).map((t) => t.uri);
+  }
+
+  async function fetchLocalTracks() {
+    const res = await Spicetify.Platform.LocalFilesAPI.getTracks();
+    return res.map((t) => t.uri);
+  }
+
+  async function fetchPlaylistTracks(id) {
+    const res = await Spicetify.Platform.PlaylistAPI.getContents(`spotify:playlist:${id}`, {
+      limit: 9999999,
+    });
+    return res.items.filter((t) => t.isPlayable).map((t) => t.uri);
+  }
+
+  async function fetchAlbumTracks(uri) {
+    const { queryAlbumTracks } = Spicetify.GraphQL.Definitions;
+    const { data, errors } = await Spicetify.GraphQL.Request(queryAlbumTracks, {
+      uri,
+      offset: 0,
+      limit: 100,
+    });
+    if (errors) throw errors[0].message;
+    if (data.albumUnion.playability.playable === false) throw "Album is not playable";
+    return (data.albumUnion?.tracksV2 ?? data.albumUnion?.tracks ?? []).items
+      .filter(({ track }) => track.playability.playable)
+      .map(({ track }) => track.uri);
+  }
+
+  async function fetchArtistTracks(uri) {
+    const queryArtistDiscographyAll = {
+      name: "queryArtistDiscographyAll",
+      operation: "query",
+      sha256Hash: "9380995a9d4663cbcb5113fef3c6aabf70ae6d407ba61793fd01e2a1dd6929b0",
+      value: null,
+    };
+    const discography = await Spicetify.GraphQL.Request(queryArtistDiscographyAll, {
+      uri,
+      offset: 0,
+      limit: 100,
+    });
+    if (discography.errors) throw discography.errors[0].message;
+
+    const releases = discography.data.artistUnion.discography.all.items.flatMap(
+      ({ releases }) => releases.items,
+    );
+    const all = [];
+    for (const album of releases) {
+      try {
+        all.push(...(await fetchAlbumTracks(album.uri)));
+      } catch (e) {
+        log("album skipped", album.uri, e);
+      }
+    }
+    return all;
+  }
+
+  async function fetchList(uri) {
+    const o = Spicetify.URI.fromString(uri);
+    const id = o._base62Id ?? o.id;
+    const { Type } = Spicetify.URI;
+    switch (o.type) {
+      case Type.PLAYLIST:
+      case Type.PLAYLIST_V2:
+        try {
+          return await fetchPlaylistTracks(id);
+        } catch (e) {
+          log("playlist fetch failed, trying liked songs", e);
+          return await fetchLikedTracks();
+        }
+      case Type.ALBUM:
+        return await fetchAlbumTracks(uri);
+      case Type.ARTIST:
+        return await fetchArtistTracks(uri);
+      case Type.COLLECTION:
+        return o.category === "local-files" ? await fetchLocalTracks() : await fetchLikedTracks();
+      default:
+        throw `Unsupported context: ${o.type}`;
+    }
+  }
+
+  /* ---------- queue window ---------- */
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function queueHead() {
+    try {
+      const nt = Spicetify.Platform.PlayerAPI._queue?._queue?.nextTracks || [];
+      return nt.map((t) => t.contextTrack?.uri ?? t.uri);
+    } catch {
+      return [];
+    }
+  }
+
+  // setQueue is async on the client side; the queue read back immediately is
+  // stale and Player.next() will race ahead of it. Push until it actually lands.
+  async function pushAndConfirm(timeout = 6000) {
+    if (!session?.remaining.length) return false;
+    const want = session.remaining[0];
+    const t0 = Date.now();
+    let tries = 0;
+    while (Date.now() - t0 < timeout) {
+      pushWindow();
+      tries++;
+      for (let i = 0; i < 10; i++) {
+        await sleep(150);
+        if (queueHead()[0] === want) return true;
+      }
+    }
+    log("push never landed after", tries, "tries");
+    return false;
+  }
+
+  function pushWindow() {
+    if (!session || !session.remaining.length) return 0;
+    const qh = Spicetify.Platform.PlayerAPI._queue;
+    const { _queue, _client } = qh || {};
+    if (!_client) throw new Error("player queue client unavailable");
+    const chunk = session.remaining.slice(0, WINDOW);
+    const nextTracks = chunk.map((uri) => ({
+      contextTrack: { uri, uid: "", metadata: { is_queued: "false" } },
+      removed: [],
+      blocked: [],
+      provider: "context",
+    }));
+    _client.setQueue({ nextTracks, prevTracks: _queue.prevTracks, queueRevision: _queue.queueRevision });
+    return chunk.length;
+  }
+
+  function consume(uri) {
+    if (!session || !uri) return false;
+    const i = session.remaining.indexOf(uri);
+    if (i === -1) return false;
+    session.remaining.splice(i, 1);
+    return true;
+  }
+
+  function onSongChange() {
+    if (!session) return;
+    try {
+      const cur = Spicetify.Player.data?.item?.uri;
+      // Leave alone if the user started something that is not part of our shuffle.
+      const ours = cur && (session.remaining.includes(cur) || cur === session.lastPlayed);
+      if (!ours && !session.pendingStart) {
+        log("left the shuffled context, stopping", cur);
+        session = null;
+        save();
+        return;
+      }
+      session.pendingStart = false;
+      session.lastPlayed = cur;
+      consume(cur);
+      if (!session.remaining.length) {
+        log("playlist exhausted");
+        session = null;
+        save();
+        return;
+      }
+      save();
+      pushAndConfirm().catch((e) => log("re-push failed", e));
+    } catch (e) {
+      log("songchange handler failed", e);
+    }
+  }
+
+  function topUpIfLow() {
+    if (!session) return;
+    try {
+      const nt = Spicetify.Platform.PlayerAPI._queue?._queue?.nextTracks?.length ?? 0;
+      if (nt < LOW) pushAndConfirm().catch((e) => log("top-up failed", e));
+    } catch (e) {
+      log("top-up check failed", e);
+    }
+  }
+
+  /* ---------- control ---------- */
+
+  async function start(uri, label) {
+    await stop(true);
+    const list = await fetchList(uri);
+    if (!list.length) {
+      Spicetify.showNotification("Shuffle++: nothing playable there");
+      return;
+    }
+    fisher(list);
+    const o = Spicetify.URI.fromString(uri);
+    const { Type } = Spicetify.URI;
+    const ctx =
+      o.type === Type.COLLECTION ? "spotify:collection:tracks" : uri;
+    session = {
+      ctx: ctx.startsWith("spotify:playlist:") ? uri : ctx,
+      remaining: list,
+      label: label || uri,
+      total: list.length,
+      lastPlayed: null,
+      pendingStart: true,
+    };
+    save();
+    const landed = await pushAndConfirm();
+    if (!landed) {
+      log("giving up: queue never took the shuffled order");
+      Spicetify.showNotification("Shuffle++: queue did not take");
+      return;
+    }
+    Spicetify.Player.next();
+    Spicetify.showNotification(`Shuffle++: ${list.length} tracks`);
+  }
+
+  async function stop(quiet) {
+    session = null;
+    save();
+    if (!quiet) Spicetify.showNotification("Shuffle++ off");
+  }
+
+  function state() {
+    return session
+      ? { ctx: session.ctx, label: session.label, total: session.total, left: session.remaining.length, head: session.remaining.slice(0, 5) }
+      : null;
+  }
+
+  /* ---------- wiring ---------- */
+
+  // After a Spotify restart the session is still on disk. Only adopt it if the
+  // player is back on the same context, otherwise it would hijack whatever the
+  // user actually pressed play on.
+  function hydrate() {
+    try {
+      const raw = Spicetify.LocalStorage.get(STORE);
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      if (!s || !s.remaining?.length) return null;
+      if (Date.now() - (s.savedAt || 0) > 12 * 3600 * 1000) return null;
+      return s;
+    } catch {
+      return null;
+    }
+  }
+
+  function tryHydrate() {
+    if (session) return false;
+    const s = hydrate();
+    if (!s) return false;
+    const ctx = Spicetify.Platform.PlayerAPI.getState()?.context?.uri;
+    const cur = Spicetify.Player.data?.item?.uri;
+    const inSession = cur && s.remaining.includes(cur);
+    if (ctx && ctx === s.ctx && inSession) {
+      session = { ...s, pendingStart: false };
+      log("resumed session,", s.remaining.length, "tracks left");
+      pushAndConfirm().catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  setTimeout(tryHydrate, 8000);
+
+  Spicetify.Player.addEventListener("songchange", onSongChange);
+  setInterval(topUpIfLow, 3000);
+
+  new Spicetify.Menu.Item("Shuffle++: stop", false, () => stop(false), "shuffle").register();
+
+  const { Type } = Spicetify.URI;
+
+  function eligible(uris) {
+    if (uris.length !== 1) return true;
+    const t = Spicetify.URI.fromString(uris[0]).type;
+    return [Type.PLAYLIST, Type.PLAYLIST_V2, Type.ALBUM, Type.ARTIST, Type.COLLECTION].includes(t);
+  }
+
+  function eligibleLiked(uris) {
+    return (
+      uris.length === 1 &&
+      Spicetify.Platform.History.location.pathname === "/collection/tracks" &&
+      Spicetify.URI.fromString(uris[0]).type === Type.TRACK
+    );
+  }
+
+  new Spicetify.ContextMenu.Item(
+    "Play with Shuffle++",
+    async (uris) => start(uris[0]),
+    eligible,
+    "shuffle",
+  ).register();
+
+  new Spicetify.ContextMenu.Item(
+    "Play with Shuffle++",
+    async (uris) => start("spotify:collection:tracks", "Liked Songs"),
+    eligibleLiked,
+    "heart-active",
+  ).register();
+
+  log("loaded");
+}
+
+boot();
