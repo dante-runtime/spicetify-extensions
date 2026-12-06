@@ -6,10 +6,16 @@ Spotify's client queue is a rolling ~80-track window refilled from the playlist 
 one-shot "true shuffle" only shuffles the first 80 tracks and then falls back to playlist order.
 Shuffle++ keeps the whole permutation and rewrites the queue window on every track change.
 
+**Timing** (3389-track Liked Songs context, measured over CDP): Fisher-Yates 0.3 ms, track fetch
+0.7–1.5 s, queue write 0.2 s when the client is idle and up to several seconds right after a context
+switch because the client is busy loading the new context. The URI list is cached in localStorage for
+30 min, so re-shuffling the same playlist skips the fetch.
+
 Usage: right-click a playlist / album / artist -> **Play with Shuffle++**.
 Liked Songs: right-click any track on the Liked Songs page.
 Off switch: Spotify menu -> **Shuffle++: stop**.
-Script hook: `window.__shufflepp` -> `start(uri)`, `stop()`, `state()`.
+Script hook: `window.__shufflepp` -> `start(uri)`, `stop()`, `state()`;
+`window.__shuffleppTiming` holds the last start's timings.
 
 ### Install (Arch / /opt/spotify + spicetify-cli)
 

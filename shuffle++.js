@@ -26,6 +26,7 @@ function init() {
   const WINDOW = 79; // client keeps ~80 next tracks; one slot is the current
   const LOW = 40; // top up when the window drops below this
   const STORE = "shufflepp:v1";
+  const lastTiming = {};
   const log = (...a) => console.log("[shuffle++]", ...a);
 
   let session = null; // { ctx, remaining: [uri], label, total }
@@ -136,6 +137,50 @@ function init() {
     }
   }
 
+  /* ---------- track-list cache ---------- */
+  // Fetching 3000+ tracks costs 0.5–1.5 s over the network. Re-shuffling the
+  // same context is common, so keep the URI list for 30 min.
+  const CACHE_PREFIX = "shufflepp:cache:";
+  const CACHE_INDEX = "shufflepp:cacheIndex";
+  const CACHE_TTL = 30 * 60 * 1000;
+  const CACHE_KEEP = 3;
+
+  function cacheIndex() {
+    try {
+      const raw = Spicetify.LocalStorage.get(CACHE_INDEX);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function readCache(key) {
+    try {
+      const raw = Spicetify.LocalStorage.get(CACHE_PREFIX + key);
+      if (!raw) return null;
+      const c = JSON.parse(raw);
+      if (!c || !Array.isArray(c.uris) || !c.uris.length) return null;
+      if (Date.now() - (c.at || 0) > CACHE_TTL) return null;
+      return c.uris;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeCache(key, uris) {
+    try {
+      Spicetify.LocalStorage.set(CACHE_PREFIX + key, JSON.stringify({ at: Date.now(), uris }));
+      const idx = cacheIndex().filter((e) => e.key !== key);
+      idx.push({ key, at: Date.now() });
+      idx.sort((a, b) => b.at - a.at);
+      idx.slice(CACHE_KEEP).forEach((e) => Spicetify.LocalStorage.remove(CACHE_PREFIX + e.key));
+      Spicetify.LocalStorage.set(CACHE_INDEX, JSON.stringify(idx.slice(0, CACHE_KEEP)));
+    } catch (e) {
+      log("cache write failed", e);
+    }
+  }
+
   /* ---------- queue window ---------- */
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -151,20 +196,24 @@ function init() {
 
   // setQueue is async on the client side; the queue read back immediately is
   // stale and Player.next() will race ahead of it. Push until it actually lands.
-  async function pushAndConfirm(timeout = 6000) {
+  async function pushAndConfirm(timeout = 5000) {
     if (!session?.remaining.length) return false;
     const want = session.remaining[0];
-    const t0 = Date.now();
-    let tries = 0;
-    while (Date.now() - t0 < timeout) {
+    const t0 = performance.now();
+    let pushes = 0;
+    while (performance.now() - t0 < timeout) {
       pushWindow();
-      tries++;
-      for (let i = 0; i < 10; i++) {
-        await sleep(150);
-        if (queueHead()[0] === want) return true;
+      pushes++;
+      for (let i = 0; i < 12; i++) {
+        await sleep(50);
+        if (queueHead()[0] === want) {
+          lastTiming.push = { ms: Math.round(performance.now() - t0), pushes };
+          return true;
+        }
       }
     }
-    log("push never landed after", tries, "tries");
+    lastTiming.push = { ms: Math.round(performance.now() - t0), pushes, failed: true };
+    log("push never landed after", pushes, "tries");
     return false;
   }
 
@@ -233,8 +282,13 @@ function init() {
   /* ---------- control ---------- */
 
   async function start(uri, label) {
+    const tStart = performance.now();
     await stop(true);
-    const list = await fetchList(uri);
+    const cached = readCache(uri);
+    const list = cached ? cached.slice() : await fetchList(uri);
+    if (!cached && list.length) writeCache(uri, list.slice());
+    const tFetch = performance.now();
+    lastTiming.cached = !!cached;
     if (!list.length) {
       Spicetify.showNotification("Shuffle++: nothing playable there");
       return;
@@ -260,6 +314,11 @@ function init() {
       return;
     }
     Spicetify.Player.next();
+    lastTiming.fetch = Math.round(tFetch - tStart);
+    lastTiming.total = Math.round(performance.now() - tStart);
+    lastTiming.tracks = list.length;
+    window.__shuffleppTiming = lastTiming;
+    log("start timings", JSON.stringify(lastTiming));
     Spicetify.showNotification(`Shuffle++: ${list.length} tracks`);
   }
 
