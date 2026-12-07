@@ -22,13 +22,31 @@ async function boot(attempt = 0) {
 }
 
 function init() {
-  window.__shufflepp = { start, stop, state, pushWindow, tryHydrate };
+  window.__shufflepp = { start, stop, state, pushWindow, tryHydrate, localIsActive };
 
   const WINDOW = 79; // client keeps ~80 next tracks; one slot is the current
   const LOW = 40; // top up when the window drops below this
   const STORE = "shufflepp:v1";
   const lastTiming = {};
   const log = (...a) => console.log("[shuffle++]", ...a);
+
+  // Spotify keeps ONE queue per session, shared by every Connect device. While
+  // another device (phone, speaker) is the active player this renderer still
+  // receives songchange events, so an unguarded re-push overwrites the queue
+  // the phone is actually using. Only own the queue when playback is local.
+  function localIsActive() {
+    try {
+      const st = Spicetify.Platform?.ConnectAPI?.state;
+      if (!st) return true; // cannot tell: keep the old behaviour
+      if (st.activeDevice) return st.activeDevice.isLocal === true;
+      const self = (st.devices || []).find((d) => d && d.id === "local_device");
+      return self ? self.isActive === true : true;
+    } catch (e) {
+      return true;
+    }
+  }
+  const remotePlayback = () => !localIsActive();
+  let remoteWas = null; // last observed remote state, for resume logging
 
   let session = null; // { ctx, remaining: [uri], label, total }
 
@@ -200,8 +218,12 @@ function init() {
 
   // setQueue is async on the client side; the queue read back immediately is
   // stale and Player.next() will race ahead of it. Push until it actually lands.
-  async function pushAndConfirm(timeout = 5000) {
+  async function pushAndConfirm(timeout = 5000, force = false) {
     if (!session?.remaining.length) return false;
+    if (!force && remotePlayback()) {
+      lastTiming.push = { skipped: "remote" };
+      return false;
+    }
     const want = session.remaining[0];
     const t0 = performance.now();
     let pushes = 0;
@@ -255,6 +277,9 @@ function init() {
 
   function onSongChange() {
     if (!session) return;
+    // A remote device moved the track. Do not consume from the permutation and
+    // do not write the queue; keep the session so it can resume locally.
+    if (remotePlayback()) return;
     try {
       const cur = Spicetify.Player.data?.item?.uri;
       // Leave alone if the user started something that is not part of our shuffle.
@@ -292,7 +317,16 @@ function init() {
   }
 
   function topUpIfLow() {
-    if (!session) return;
+    const remote = remotePlayback();
+    if (session && remote !== remoteWas) {
+      remoteWas = remote;
+      log(remote ? "another device took playback, holding the queue" : "playback is local again, re-arming");
+      if (!remote) {
+        pushAndConfirm().catch((e) => log("re-arm failed", e));
+        return;
+      }
+    }
+    if (!session || remote) return;
     try {
       const nt = Spicetify.Platform.PlayerAPI._queue?._queue?.nextTracks?.length ?? 0;
       if (nt < LOW) pushAndConfirm().catch((e) => log("top-up failed", e));
@@ -329,7 +363,9 @@ function init() {
       pendingStart: true,
     };
     save();
-    const landed = await pushAndConfirm();
+    // User explicitly asked to play here: push even if a remote device is still
+    // marked active, the next() below takes playback over on this machine.
+    const landed = await pushAndConfirm(5000, true);
     if (!landed) {
       log("giving up: queue never took the shuffled order");
       Spicetify.showNotification("Shuffle++: queue did not take");
@@ -352,7 +388,7 @@ function init() {
 
   function state() {
     return session
-      ? { ctx: session.ctx, label: session.label, total: session.total, left: session.remaining.length, head: session.remaining.slice(0, 5) }
+      ? { ctx: session.ctx, label: session.label, total: session.total, left: session.remaining.length, remote: remotePlayback(), head: session.remaining.slice(0, 5) }
       : null;
   }
 
