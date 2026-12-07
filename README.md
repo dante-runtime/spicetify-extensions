@@ -19,18 +19,19 @@ Script hook: `window.__shufflepp` -> `start(uri)`, `stop()`, `state()`;
 
 ### Install (Arch / /opt/spotify + spicetify-cli)
 
+Standard CLI path — `config extensions` appends (verified on spicetify-cli 2.46.7), `apply` copies the
+files and rewrites `index.html`:
+
 ```bash
 CFG=$HOME/.config/spicetify
 install -m 644 shuffle++.js "$CFG/Extensions/shuffle++.js"
-sudo install -m 644 -o "$USER" shuffle++.js /opt/spotify/Apps/xpui/extensions/shuffle++.js
-# add before </body> in /opt/spotify/Apps/xpui/index.html:
-#   <script defer src='extensions/shuffle++.js'></script>
-# append to extensions = in $CFG/config-xpui.ini, pipe-separated:
-#   extensions = hires-cover.js|shuffle++.js
+spicetify config extensions shuffle++.js
+spicetify apply
 ```
 
-Do not run `spicetify config extensions <file>` (it replaces the list) and do not run
-`spicetify apply` if `CustomApps/marketplace` is empty (it drops the Marketplace app).
+`spicetify config extensions` with no value prints the current list. Before applying, back up
+`/opt/spotify/Apps/xpui/{index.html,extensions}` and check `ls "$CFG/CustomApps"` against `custom_apps`
+in the ini — a listed custom app with no source directory is the only thing `apply` can drop.
 
 Requires Spotify desktop + Spicetify. Uses the private `PlayerAPI._queue._client.setQueue` API, so a
 Spotify update can break it; failure mode is "does nothing".
@@ -47,13 +48,12 @@ working path: splice `createQueueItem({uri}, true)` in after the last `provider 
 write the window back with `setQueue`. The native method stays as a fallback.
 
 Loaded by its own `<script>` tag, independent of `shuffle++.js` — the two extensions solve different
-problems and neither depends on the other. Add before `</body>` in `/opt/spotify/Apps/xpui/index.html`:
+problems and neither depends on the other.
 
 ```bash
 install -m 644 queue-fix.js "$CFG/Extensions/queue-fix.js"
-sudo install -m 644 -o "$USER" queue-fix.js /opt/spotify/Apps/xpui/extensions/queue-fix.js
-# <script defer src='extensions/queue-fix.js'></script>
-# extensions = hires-cover.js|shuffle++.js|queue-fix.js
+spicetify config extensions queue-fix.js
+spicetify apply
 ```
 
 Both extensions are wrapped in IIFEs: top-level names share one global scope, and two files each
