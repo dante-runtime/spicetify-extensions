@@ -34,3 +34,27 @@ Do not run `spicetify config extensions <file>` (it replaces the list) and do no
 
 Requires Spotify desktop + Spicetify. Uses the private `PlayerAPI._queue._client.setQueue` API, so a
 Spotify update can break it; failure mode is "does nothing".
+
+## queue-fix.js — makes "Add to queue" work at all
+
+Spotify 1.3.8.620 sends a one-track add through the player-service `AddToQueue` RPC. That RPC
+resolves without error and changes nothing when the client has no live playback session (paused, idle
+after suspend, stale `playbackId`) — the button looks dead and no toast appears. Multi-item adds take a
+different path (rebuild `nextTracks` + `setQueue`) and always work.
+
+This extension patches `PlayerAPI.addToQueue` and the queue handle's `addToQueue` so every add takes the
+working path: splice `createQueueItem({uri}, true)` in after the last `provider === "queue"` entry and
+write the window back with `setQueue`. The native method stays as a fallback.
+
+Loaded dynamically by `shuffle++.js` (`document.createElement("script")`), because a static tag added
+to `xpui/index.html` is not reliably picked up on a cold start — the app can serve a cached document and
+cached JS. After any extension edit, Ctrl+R in Spotify once.
+
+Both extensions are wrapped in IIFEs: top-level names share one global scope, and two files each
+declaring `function boot()` silently kill each other's init.
+
+```bash
+install -m 644 queue-fix.js "$CFG/Extensions/queue-fix.js"
+sudo install -m 644 -o "$USER" queue-fix.js /opt/spotify/Apps/xpui/extensions/queue-fix.js
+# extensions = hires-cover.js|shuffle++.js|queue-fix.js
+```

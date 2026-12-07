@@ -1,3 +1,4 @@
+(() => {
 // NAME: Shuffle++
 // DESCRIPTION: True shuffle that survives Spotify's rolling queue window.
 // Behaviour: shuffles the whole context once, then re-fills the ~80-track
@@ -188,9 +189,12 @@ function init() {
   function queueHead() {
     try {
       const nt = Spicetify.Platform.PlayerAPI._queue?._queue?.nextTracks || [];
-      return nt.map((t) => t.contextTrack?.uri ?? t.uri);
+      // User-queued tracks sit in front of our window; skip them so the
+      // confirm loop still compares against the head of the shuffled list.
+      const t = nt.find((x) => x.provider !== "queue");
+      return t ? (t.contextTrack?.uri ?? t.uri) : null;
     } catch {
-      return [];
+      return null;
     }
   }
 
@@ -206,7 +210,7 @@ function init() {
       pushes++;
       for (let i = 0; i < 12; i++) {
         await sleep(50);
-        if (queueHead()[0] === want) {
+        if (queueHead() === want) {
           lastTiming.push = { ms: Math.round(performance.now() - t0), pushes };
           return true;
         }
@@ -222,13 +226,21 @@ function init() {
     const qh = Spicetify.Platform.PlayerAPI._queue;
     const { _queue, _client } = qh || {};
     if (!_client) throw new Error("player queue client unavailable");
-    const chunk = session.remaining.slice(0, WINDOW);
-    const nextTracks = chunk.map((uri) => ({
-      contextTrack: { uri, uid: "", metadata: { is_queued: "false" } },
-      removed: [],
-      blocked: [],
-      provider: "context",
-    }));
+    // Tracks the user added by hand live in the same window with provider
+    // "queue". Keep them at the front, untouched, and fill the rest with our
+    // permutation — otherwise every re-push eats the manual queue.
+    const queued = (_queue.nextTracks || []).filter((t) => t.provider === "queue");
+    const room = Math.max(0, WINDOW - queued.length);
+    const chunk = session.remaining.slice(0, room);
+    const nextTracks = [
+      ...queued,
+      ...chunk.map((uri) => ({
+        contextTrack: { uri, uid: "", metadata: { is_queued: "false" } },
+        removed: [],
+        blocked: [],
+        provider: "context",
+      })),
+    ];
     _client.setQueue({ nextTracks, prevTracks: _queue.prevTracks, queueRevision: _queue.queueRevision });
     return chunk.length;
   }
@@ -247,10 +259,20 @@ function init() {
       const cur = Spicetify.Player.data?.item?.uri;
       // Leave alone if the user started something that is not part of our shuffle.
       const ours = cur && (session.remaining.includes(cur) || cur === session.lastPlayed);
-      if (!ours && !session.pendingStart) {
+      // A track the user queued by hand is not in our permutation; play it and
+      // keep shuffling behind it instead of tearing the session down.
+      const queuedPlay =
+        (Spicetify.Platform.PlayerAPI._queue?._queue?.track?.metadata?.is_queued === "true") ||
+        Spicetify.Platform.PlayerAPI._queue?._queue?.track?.provider === "queue";
+      if (!ours && !queuedPlay && !session.pendingStart) {
         log("left the shuffled context, stopping", cur);
         session = null;
         save();
+        return;
+      }
+      if (queuedPlay && !ours) {
+        save();
+        pushAndConfirm().catch((e) => log("re-push failed", e));
         return;
       }
       session.pendingStart = false;
@@ -409,3 +431,17 @@ function init() {
 }
 
 boot();
+
+/* Companion fix: single-item "Add to queue" is silently dropped in Spotify
+   1.3.8.620 while playback is idle. queue-fix.js reroutes it through setQueue.
+   Loaded dynamically because the static tag in xpui/index.html does not survive
+   the app's document rewrite. */
+if (!window.__queueFix && !document.querySelector("script[data-queue-fix]")) {
+  const s = document.createElement("script");
+  s.src = "extensions/queue-fix.js";
+  s.defer = true;
+  s.dataset.queueFix = "1";
+  document.head.appendChild(s);
+}
+
+})();
