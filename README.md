@@ -46,15 +46,28 @@ This extension patches `PlayerAPI.addToQueue` and the queue handle's `addToQueue
 working path: splice `createQueueItem({uri}, true)` in after the last `provider === "queue"` entry and
 write the window back with `setQueue`. The native method stays as a fallback.
 
-Loaded dynamically by `shuffle++.js` (`document.createElement("script")`), because a static tag added
-to `xpui/index.html` is not reliably picked up on a cold start — the app can serve a cached document and
-cached JS. After any extension edit, Ctrl+R in Spotify once.
-
-Both extensions are wrapped in IIFEs: top-level names share one global scope, and two files each
-declaring `function boot()` silently kill each other's init.
+Loaded by its own `<script>` tag, independent of `shuffle++.js` — the two extensions solve different
+problems and neither depends on the other. Add before `</body>` in `/opt/spotify/Apps/xpui/index.html`:
 
 ```bash
 install -m 644 queue-fix.js "$CFG/Extensions/queue-fix.js"
 sudo install -m 644 -o "$USER" queue-fix.js /opt/spotify/Apps/xpui/extensions/queue-fix.js
+# <script defer src='extensions/queue-fix.js'></script>
 # extensions = hires-cover.js|shuffle++.js|queue-fix.js
 ```
+
+Both extensions are wrapped in IIFEs: top-level names share one global scope, and two files each
+declaring `function boot()` silently kill each other's init.
+
+Diagnosis traps, in order of how much time they cost:
+
+- **A failed single add is buffered, not dropped.** Spotify writes unacknowledged queue operations to
+  `~/.cache/spotify/Users/<user>-user/list_player_queue_operations` and replays them on every launch.
+  Reproduced queue additions keep reappearing after a restart until that file is removed with the app
+  closed. Clear the queue, then delete the file, then relaunch.
+- **Right-click automation can carry a stale multi-selection.** A context-menu "Add to queue" on 16
+  selected rows sends one call with 16 uris; it looks exactly like a code bug that duplicates tracks.
+  Clear the selection (Escape, then click a neutral area) before trusting a click test.
+- **Kill the app with the right pattern.** `pkill -f '^/opt/spotify/spotify$'` does not match an instance
+  launched with extra args (a debug port), so a "restart" leaves the old process running and every
+  measurement is read from stale code. Use `'^/opt/spotify/spotify($| )'` and verify the pid changed.

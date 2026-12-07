@@ -432,16 +432,4 @@ function init() {
 
 boot();
 
-/* Companion fix: single-item "Add to queue" is silently dropped in Spotify
-   1.3.8.620 while playback is idle. queue-fix.js reroutes it through setQueue.
-   Loaded dynamically because the static tag in xpui/index.html does not survive
-   the app's document rewrite. */
-if (!window.__queueFix && !document.querySelector("script[data-queue-fix]")) {
-  const s = document.createElement("script");
-  s.src = "extensions/queue-fix.js";
-  s.defer = true;
-  s.dataset.queueFix = "1";
-  document.head.appendChild(s);
-}
-
 })();
