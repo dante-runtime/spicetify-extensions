@@ -76,4 +76,4 @@ Diagnosis traps, in order of how much time they cost:
 
 ## License
 
-MIT. Take it, fork it, ship it.
+WTFPL v2. You just DO WHAT THE FUCK YOU WANT TO.
