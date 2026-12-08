@@ -1,5 +1,7 @@
 # Spicetify extensions
 
+[![made with AI](https://img.shields.io/badge/made_with-AI-8b5cf6?style=flat-square)](https://github.com/topics/made-with-ai)
+
 ## shuffle++.js — true shuffle for Spotify
 
 Spotify's client queue is a rolling ~80-track window refilled from the playlist context, so any
