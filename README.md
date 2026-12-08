@@ -73,3 +73,7 @@ Diagnosis traps, in order of how much time they cost:
 - **Kill the app with the right pattern.** `pkill -f '^/opt/spotify/spotify$'` does not match an instance
   launched with extra args (a debug port), so a "restart" leaves the old process running and every
   measurement is read from stale code. Use `'^/opt/spotify/spotify($| )'` and verify the pid changed.
+
+## License
+
+MIT. Take it, fork it, ship it.
