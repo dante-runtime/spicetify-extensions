@@ -271,7 +271,12 @@ function init() {
     if (!session || !uri) return false;
     const i = session.remaining.indexOf(uri);
     if (i === -1) return false;
-    session.remaining.splice(i, 1);
+    // A forward jump in the queue (clicking a track further down "Next up")
+    // plays that track and natively drops everything above it. Drop those here
+    // too, otherwise the re-push below puts the skipped tracks straight back at
+    // the head of the window and the queue looks frozen at the click point.
+    if (i > 0) log("jumped", i, "tracks ahead, dropping the skipped ones");
+    session.remaining.splice(0, i + 1);
     return true;
   }
 
