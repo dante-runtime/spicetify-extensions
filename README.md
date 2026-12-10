@@ -2,7 +2,7 @@
 
 [![made with AI](https://img.shields.io/badge/made_with-AI-8b5cf6?style=flat-square)](https://github.com/topics/made-with-ai)
 
-## true-shuffle.js — a shuffle that is actually random
+## shuffle++.js — the shuffle
 
 Spotify's play queue is a rolling window of about 80 entries, and the client refills the tail of that
 window from whatever context (playlist, album, …) is loaded. Hand it a whole playlist and it only ever
@@ -30,15 +30,15 @@ Nothing fake: it drives the same queue the player UI shows. If you open **Next u
 runs, the entries are real queue entries (`provider: "queue"`), not a context rewrite, and they play
 in the shuffled order.
 
-- **Play with True Shuffle** — right-click a playlist, album, artist, or the Liked Songs page.
-- **True Shuffle: shuffle the current context** — Spotify menu, shuffles whatever is already playing.
-- **True Shuffle: stop** — Spotify menu, drops the session; the queue keeps playing as-is.
-- Script hook: `window.__trueShuffle` → `start(ctxUri, label)`, `stop()`, `state()`, `history()`,
-  `push()`. `window.__trueShuffleTiming` holds the last write's timings, `history()` is a ring of what
+- **Play with Shuffle++** — right-click a playlist, album, artist, or the Liked Songs page.
+- **Shuffle++: shuffle the current context** — Spotify menu, shuffles whatever is already playing.
+- **Shuffle++: stop** — Spotify menu, drops the session; the queue keeps playing as-is.
+- Script hook: `window.__shufflepp` → `start(ctxUri, label)`, `stop()`, `state()`, `history()`,
+  `push()`. `window.__shuffleppTiming` holds the last write's timings, `history()` is a ring of what
   the extension actually did — the fastest way to answer "why did it do that".
 
 Sessions survive a page reload and an app restart: the permutation is kept in localStorage under
-`trueshuffle:v1` and re-adopted only when the restored queue still contains one of its tracks.
+`shufflepp:v2` and re-adopted only when the restored queue still contains one of its tracks.
 
 ### Measured behaviour (Spotify 1.3.8.620)
 
@@ -85,8 +85,8 @@ with `--disable-background-timer-throttling`.
 
 ```bash
 CFG=$HOME/.config/spicetify
-install -m 644 true-shuffle.js "$CFG/Extensions/true-shuffle.js"
-spicetify config extensions true-shuffle.js
+install -m 644 shuffle++.js "$CFG/Extensions/shuffle++.js"
+spicetify config extensions shuffle++.js
 spicetify apply
 ```
 
@@ -102,12 +102,6 @@ break it. Failure mode is "does nothing"; the queue is never left in a state the
 `test/` holds the CDP harness used to check the behaviour on a live client (start, advance, jump,
 refill, manual add, remote-device guard, reload). See `test/README.md`.
 
-## shuffle++.js — the earlier attempt
-
-Predecessor of `true-shuffle.js`, kept for reference. Same idea, more accumulated patches; its
-permutation and queue handling were folded into the rewrite. Do not run both at once — two extensions
-writing the same queue window fight over it.
-
 ## queue-fix.js — makes "Add to queue" work at all
 
 Spotify 1.3.8.620 sends a one-track add through the player-service `AddToQueue` RPC. That RPC
@@ -118,7 +112,7 @@ different path (rebuild `nextTracks` + `setQueue`) and always work.
 This extension patches `PlayerAPI.addToQueue` and the queue handle's `addToQueue` so every add takes the
 working path: splice `createQueueItem({uri}, true)` in before the last queued-but-not-ours entry and
 write the window back with `setQueue`. The native method stays as a fallback. Entries stamped by a
-shuffle extension (`spp` from shuffle++, `tsq` from true-shuffle) are treated as the shuffled block, so
+shuffle extension (`spp` from the current build, `tsq` from the old one) are treated as the shuffled block, so
 a manual add lands in front of it and actually plays.
 
 Loaded by its own `<script>` tag, independent of the shuffle extensions — the problems are different

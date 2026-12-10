@@ -1,7 +1,7 @@
 (async () => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const P = Spicetify.Platform;
-  const T = window.__trueShuffle;
+  const T = window.__shufflepp;
   const q = () => P.PlayerAPI._queue._queue;
   const w = () => (q().nextTracks || []).map((t) => t.contextTrack?.uri || t.uri);
   const R = { pass: [], fail: [] };
@@ -46,7 +46,7 @@
   check("jump: consumed exactly the skipped tracks", !!st && st.left === 2751 - 1 - 1 - 3 - 16, { left: st && st.left });
 
   R.state = T.state();
-  R.timing = window.__trueShuffleTiming;
+  R.timing = window.__shuffleppTiming;
   R.hist = T.history().slice(-5);
   return JSON.stringify(R);
 })()

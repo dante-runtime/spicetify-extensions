@@ -1,7 +1,7 @@
 (async () => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const P = Spicetify.Platform;
-  const T = window.__trueShuffle;
+  const T = window.__shufflepp;
   const q = () => P.PlayerAPI._queue._queue;
   const w = () => (q().nextTracks || []).map((t) => t.contextTrack?.uri || t.uri);
   const R = { pass: [], fail: [] };
@@ -95,7 +95,7 @@
     check("T4 window heals to a clean full window", healed, { win: w().length, dup: w().length - new Set(w()).size });
 
     // ---------- T5 foreign manual add
-    const seen = new Set(JSON.parse(Spicetify.LocalStorage.get("trueshuffle:v1")).seen);
+    const seen = new Set(JSON.parse(Spicetify.LocalStorage.get("shufflepp:v2")).seen);
     const other = await P.PlaylistAPI.getContents(SMALL, { limit: 90 });
     const manual = other.items.map((t) => t.uri).find((u) => !seen.has(u));
     await Promise.race([P.PlayerAPI.addToQueue([{ uri: manual }]), wait(5000)]);
@@ -151,7 +151,7 @@
   } catch (e) {
     R.error = String((e && (e.stack || e)) || e);
   }
-  R.timing = window.__trueShuffleTiming;
+  R.timing = window.__shuffleppTiming;
   R.histTail = T.history().slice(-4);
   return JSON.stringify(R);
 })()

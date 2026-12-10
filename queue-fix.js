@@ -44,12 +44,12 @@ function install() {
   // A shuffle extension fills the window with client queue entries of its own,
   // marked by a uid prefix. A manual add has to land in front of that block,
   // otherwise it is spliced past the client's ~80-entry cap and never plays.
-  // Both extensions stamp: shuffle++ uses "spp", true-shuffle uses "tsq".
+  // Entries from an older build carry "tsq", current ones "spp".
   const isShuffleEntry = (t) => {
     if (/^(spp|tsq)[:-]/.test(String(t?.contextTrack?.uid ?? ""))) return true;
     return !!(window.__shufflepp?.isOurs && window.__shufflepp.isOurs(t));
   };
-  const shuffleActive = () => !!(window.__shufflepp?.state?.() || window.__trueShuffle?.state?.());
+  const shuffleActive = () => !!(window.__shufflepp?.state?.() || window.__shufflepp?.isOurs);
 
   function buildPush(items) {
     const q = handle._queue;

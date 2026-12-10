@@ -1,7 +1,7 @@
 (async () => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const P = Spicetify.Platform;
-  const T = window.__trueShuffle;
+  const T = window.__shufflepp;
   const q = () => P.PlayerAPI._queue._queue;
   const w = () => (q().nextTracks || []).map((t) => t.contextTrack?.uri || t.uri);
   const R = { pass: [], fail: [], steps: [] };
@@ -54,7 +54,7 @@
   check("window is not playlist order", consecutive <= 2, { consecutive, sample: seq.slice(0, 10) });
 
   R.hist = T.history().slice(-6);
-  R.timing = window.__trueShuffleTiming;
+  R.timing = window.__shuffleppTiming;
   R.state = T.state();
   return JSON.stringify(R);
 })()
