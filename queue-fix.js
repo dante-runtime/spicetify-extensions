@@ -59,6 +59,8 @@ function install() {
     let at = -1;
     if (shuffledAt >= 0) {
       at = shuffledAt - 1; // insert directly before the shuffled block
+    } else if (window.__shufflepp?.state?.()) {
+      at = -1; // shuffle is running but the uids are gone: front of the window
     } else {
       for (let i = 0; i < next.length; i++) if (next[i].provider === "queue") at = i;
     }

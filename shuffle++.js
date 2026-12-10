@@ -29,8 +29,8 @@ async function boot(attempt = 0) {
 }
 
 function init() {
-  // isOurs/ourEntries are consts defined further down; wrap them so the export
-  // line does not hit the temporal dead zone.
+  // isOurs/pushedEntries are consts/functions defined further down; wrap them
+  // so the export line does not hit the temporal dead zone.
   window.__shufflepp = {
     start,
     stop,
@@ -39,7 +39,7 @@ function init() {
     tryHydrate,
     localIsActive,
     isOurs: (t) => isOurs(t),
-    ourEntries: () => ourEntries(),
+    pushedEntries: () => pushedEntries(),
   };
 
   const WINDOW = 79; // client keeps ~80 next tracks; one slot is the current
@@ -224,39 +224,46 @@ function init() {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // Our entries are identifiable by the uid we stamp on them. The client
-  // rewrites contextTrack.metadata wholesale on every write, so metadata is
-  // useless as a marker; uid is the one field it keeps verbatim.
+  // rewrites contextTrack.metadata wholesale on every write, and it re-stamps
+  // uid once an entry becomes the playing track, so uid is a debugging hint
+  // only — nothing may depend on it. The dependable test is membership: the
+  // window is built from `session.remaining`, so an entry whose uri is in
+  // `remaining` came from us, and a queue entry that is not is a manual add.
   const isOurs = (t) => String(t?.contextTrack?.uid ?? "").startsWith(UID);
   const uriOfItem = (t) => t?.contextTrack?.uri ?? t?.uri ?? null;
 
-  function ourEntries() {
+  function pushedEntries() {
     try {
       const nt = Spicetify.Platform.PlayerAPI._queue?._queue?.nextTracks || [];
-      return nt.filter(isOurs).map((t) => ({ uid: t.contextTrack.uid, uri: uriOfItem(t) }));
+      if (!session) return [];
+      return nt.filter((t) => session.remaining.includes(uriOfItem(t)));
     } catch {
       return [];
     }
   }
 
   // setQueue is async on the client side; the queue read back immediately is
-  // stale and Player.next() will race ahead of it. Push until the state we
-  // stamped onto this push is actually in the window.
+  // stale and Player.next() will race ahead of it. Confirm by the uri sequence
+  // we pushed rather than by uid: the client re-stamps uid when an entry starts
+  // playing, and compares against a stale window correctly fail because a
+  // consume always moves the head.
   async function pushAndConfirm(timeout = 5000, force = false) {
     if (!session?.remaining.length) return false;
     if (!force && remotePlayback()) {
       lastTiming.push = { skipped: "remote" };
       return false;
     }
-    const want = session.remaining[0];
     const t0 = performance.now();
     let pushes = 0;
     while (performance.now() - t0 < timeout) {
       const pushed = pushWindow();
       pushes++;
+      if (!pushed?.chunk.length) return false;
       for (let i = 0; i < 12; i++) {
         await sleep(50);
-        const landed = pushed?.uid && ourEntries().some((e) => e.uid === pushed.uid && e.uri === want);
-        if (landed) {
+        const nt = Spicetify.Platform.PlayerAPI._queue?._queue?.nextTracks || [];
+        const got = nt.slice(pushed.at, pushed.at + pushed.chunk.length).map(uriOfItem);
+        if (got.length === pushed.chunk.length && got.every((u, k) => u === pushed.chunk[k])) {
           lastTiming.push = { ms: Math.round(performance.now() - t0), pushes };
           return true;
         }
@@ -274,10 +281,12 @@ function init() {
     if (!_queue || !_client || typeof qh.createQueueItem !== "function") {
       throw new Error("player queue client unavailable");
     }
-    // Tracks the user added by hand are client queue entries we did not stamp.
-    // Keep them at the front, untouched, and fill the rest with our
-    // permutation — otherwise every re-push eats the manual queue.
-    const theirs = (_queue.nextTracks || []).filter((t) => t.provider === "queue" && !isOurs(t));
+    // A queue entry whose uri is not in the permutation was added by hand: keep
+    // it in front, untouched, and fill the rest with our window — otherwise
+    // every re-push eats the manual queue.
+    const theirs = (_queue.nextTracks || []).filter(
+      (t) => t.provider === "queue" && !session.remaining.includes(uriOfItem(t)),
+    );
     const room = Math.max(0, WINDOW - theirs.length);
     const chunk = session.remaining.slice(0, room);
     const stamp = Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
@@ -291,7 +300,7 @@ function init() {
       prevTracks: _queue.prevTracks,
       queueRevision: _queue.queueRevision,
     });
-    return { uid: mine[0]?.contextTrack.uid ?? null, uri: chunk[0] ?? null, count: chunk.length };
+    return { chunk, at: theirs.length };
   }
 
   function consume(uri) {
@@ -315,11 +324,11 @@ function init() {
     try {
       const cur = Spicetify.Player.data?.item?.uri;
       const track = Spicetify.Platform.PlayerAPI._queue?._queue?.track;
-      // Our entries are client queue entries stamped with our uid; a track the
-      // user queued by hand is a client queue entry without it. Anything else
-      // means the user left the shuffle (clicked a playlist track, radio, etc).
-      const playedOurs = track ? isOurs(track) : !!(cur && session.remaining.includes(cur));
-      const queuedByHand = !!track && track.provider === "queue" && !isOurs(track);
+      // Membership, not uid: the client re-stamps uid when a queue entry starts
+      // playing, so a uid test reports our own tracks as foreign and the
+      // handler stops consuming — the queue then loops on the same head.
+      const playedOurs = !!(cur && session.remaining.includes(cur));
+      const queuedByHand = !!(track && track.provider === "queue" && !playedOurs);
       if (!playedOurs && !queuedByHand && !session.pendingStart) {
         log("left the shuffled context, stopping", cur);
         session = null;
@@ -368,8 +377,13 @@ function init() {
     }
     if (!session || remote) return;
     try {
-      const ours = ourEntries().length;
-      if (ours < LOW) pushAndConfirm().catch((e) => log("top-up failed", e));
+      const ours = pushedEntries().length;
+      // Only refill when the permutation still holds tracks that are not in the
+      // window. A playlist shorter than the window is already fully queued, and
+      // re-pushing it every 3 s just churns the queue under the player.
+      if (ours < LOW && session.remaining.length > ours) {
+        pushAndConfirm().catch((e) => log("top-up failed", e));
+      }
     } catch (e) {
       log("top-up check failed", e);
     }
@@ -457,11 +471,11 @@ function init() {
     const ctx = Spicetify.Platform.PlayerAPI.getState()?.context?.uri;
     const cur = Spicetify.Player.data?.item?.uri;
     const inSession = !!(cur && s.remaining.includes(cur));
-    // The player context never changes to the shuffled list (we never call
-    // updateContext — it wipes the queue), so after a restart the context check
-    // alone refuses a session that is genuinely ours. Our own stamped entries
-    // sitting in the restored window are the real proof.
-    const windowIsOurs = ourEntries().length > 0;
+    // The client restores the queue after a reload; any entry whose uri is still
+    // in the stored permutation proves this window is ours. The player context
+    // is useless for this — we never change it (updateContext wipes the queue).
+    const nt = Spicetify.Platform.PlayerAPI._queue?._queue?.nextTracks || [];
+    const windowIsOurs = nt.some((t) => s.remaining.includes(uriOfItem(t)));
     if (!windowIsOurs && !(ctx && ctx === s.ctx && inSession)) return false;
     const rest = s.remaining.slice();
     if (inSession) rest.splice(0, rest.indexOf(cur) + 1); // that one is already playing
