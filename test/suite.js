@@ -103,9 +103,15 @@
     check("T5 manual add reaches the window", w().includes(manual), { manual, head: w().slice(0, 3) });
     await T.push();
     await wait(1500);
+    // "Add to queue" puts the track next, so by the time we look it may already be
+    // playing: both outcomes are the feature working.
+    const playedIt = Spicetify.Player.data?.item?.uri === manual;
     const after = w();
-    check("T5 manual add survives a rewrite", after.includes(manual), after.slice(0, 3));
-    check("T5 manual add sits ahead of the shuffled block", after.indexOf(manual) >= 0 && after.indexOf(manual) < after.indexOf(T.state().head[0]), {
+    check("T5 manual add survives a rewrite (or has played)", after.includes(manual) || playedIt, {
+      head: after.slice(0, 3),
+      playedIt,
+    });
+    check("T5 manual add sits ahead of the shuffled block", playedIt || (after.indexOf(manual) >= 0 && after.indexOf(manual) < after.indexOf(T.state().head[0])), {
       at: after.indexOf(manual),
       block: after.indexOf(T.state().head[0]),
     });

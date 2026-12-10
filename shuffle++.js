@@ -52,9 +52,12 @@
   let remote = null; // last observed remote state
   let snapshot = []; // uris in the window as this extension last knew it
   let lastChangeAt = 0; // when the player last changed track
+  let lastWriteAt = 0; // when we last wrote the window (our own clears count)
   let failCount = 0; // consecutive failed writes
+  let lastFailAt = 0; // when a write last failed, for clear detection
   let nextPushAt = 0; // backoff deadline after a failed write
   const timers = { tick: null, settle: null, resume: null, persist: null };
+  const menuItems = []; // registered Menu/ContextMenu items, for teardown
   const timing = {};
   // Bounded ring of what the extension actually did, readable from the console.
   const history = [];
@@ -105,7 +108,8 @@
   }
 
   async function albumUris(uri) {
-    const { queryAlbumTrackUris } = Spicetify.GraphQL.Definitions;
+    const queryAlbumTrackUris = Spicetify.GraphQL?.Definitions?.queryAlbumTrackUris;
+    if (!queryAlbumTrackUris) throw new Error("Spotify GraphQL API unavailable — restart Spotify");
     const out = [];
     for (let offset = 0; offset < 5000; offset += PAGE) {
       const { data, errors } = await Spicetify.GraphQL.Request(queryAlbumTrackUris, {
@@ -114,8 +118,10 @@
         limit: PAGE,
       });
       if (errors?.length) throw errors[0].message;
+      if (data?.albumUnion?.playability?.playable === false) throw new Error("album is not playable");
       const items = data?.albumUnion?.tracksV2?.items || data?.albumUnion?.tracks?.items || [];
       for (const it of items) {
+        if (it?.track?.playability?.playable === false) continue;
         const u = it?.track?.uri || it?.uri;
         if (u) out.push(u);
       }
@@ -127,14 +133,19 @@
   // A discography repeats tracks across singles and compilations, so it is deduped
   // here; playlists are left alone, where a deliberate duplicate must survive.
   async function artistUris(uri) {
-    const query = {
+    if (!Spicetify.GraphQL?.Request) throw new Error("Spotify GraphQL API unavailable — restart Spotify");
+    const query = Spicetify.GraphQL.Definitions?.queryArtistDiscographyAll ?? {
       name: "queryArtistDiscographyAll",
       operation: "query",
       sha256Hash: "9380995a9d4663cbcb5113fef3c6aabf70ae6d407ba61793fd01e2a1dd6929b0",
       value: null,
     };
     const { data, errors } = await Spicetify.GraphQL.Request(query, { uri, offset: 0, limit: 50 });
-    if (errors?.length) throw errors[0].message;
+    if (errors?.length) {
+      const msg = String(errors[0]?.message ?? errors[0]);
+      if (/PersistedQueryNotFound/i.test(msg)) throw new Error("artist discography query is stale — update the extension");
+      throw new Error(msg);
+    }
     const releases =
       data?.artistUnion?.discography?.all?.items?.flatMap((g) => g?.releases?.items || []) || [];
     const seen = new Set();
@@ -217,7 +228,9 @@
         if (st.activeDevice) return st.activeDevice.isLocal === true;
         const self = (st.devices || []).find((d) => d && d.id === "local_device");
         if (self) return self.isActive === true;
-        return false; // a device list with no local device is not this machine
+        // A device list that does not name us is not evidence of a remote player;
+        // treating it as remote would silently stop every write.
+        return true;
       }
       const ps = Spicetify.Platform?.PlayerAPI?.getState?.();
       if (ps && typeof ps.isLocal === "boolean") return ps.isLocal;
@@ -227,12 +240,31 @@
     }
   }
 
+  // Which queued entries are ours? The uid stamp, not uri membership: `seen` holds
+  // every track of the context, so once the permutation is shorter than the window
+  // the client's own tail refill would be counted as ours and every poll would look
+  // like a violation. Membership is only a fallback for a window whose stamps were
+  // re-written out from under us.
+  // Stamps only. Falling back to uri membership would count the client's own context
+  // tail as ours once the permutation is shorter than the window, which is the
+  // rewrite-every-tick spiral. A window with no stamps at all is not ours any more:
+  // the clear detector ends the session rather than fighting for it back.
+  function ownUris(queue) {
+    const items = (queue || queueState())?.nextTracks || [];
+    return items.filter(isStamped).map(uriOf).filter(Boolean);
+  }
+
   // The user's own "Add to queue" entries: client queue entries carrying no shuffle
-  // stamp that are not part of this session's tracks.
+  // stamp, minus leftovers from the session this one replaced (a played entry loses
+  // its stamp when the client re-issues it, so `stale` is what keeps an old window
+  // from being preserved as if the user had queued it by hand).
   function foreignItems(queue) {
-    return (queue?.nextTracks || []).filter(
-      (t) => t && t.provider === "queue" && uriOf(t) && !isStamped(t) && !(session && session.seen.has(uriOf(t))),
-    );
+    // Unstamped client queue entries are the user's. Entries left behind by the
+    // session this one replaced still carry its stamp and are dropped above; a
+    // re-stamped *played* entry cannot sit in nextTracks, so nothing stale survives
+    // this test — and excluding by uri ever again would start eating hand-queued
+    // tracks from playlists this session happens to share a track with.
+    return (queue?.nextTracks || []).filter((t) => t && t.provider === "queue" && uriOf(t) && !isStamped(t));
   }
 
   // Keep those foreign entries at the front (they are the only thing in the window
@@ -243,15 +275,15 @@
     const prefix = `${STAMP}:${session.nonce}:`;
     const keep = foreignItems(queue);
     const room = Math.max(0, WINDOW - keep.length);
-    const mine = session.remaining.slice(0, room);
-    const items = mine
-      .map((uri, i) => {
-        const item = handle.createQueueItem({ uri }, true);
-        if (!item) return null;
-        if (item.contextTrack) item.contextTrack.uid = `${prefix}${i.toString(36)}`;
-        return item;
-      })
-      .filter(Boolean);
+    const mine = [];
+    const items = [];
+    for (const uri of session.remaining.slice(0, room)) {
+      const item = handle.createQueueItem({ uri }, true);
+      if (!item) continue; // a dropped item must not leave `mine` out of step
+      if (item.contextTrack) item.contextTrack.uid = `${prefix}${mine.length.toString(36)}`;
+      mine.push(uri);
+      items.push(item);
+    }
     return { nextTracks: keep.concat(items), mine, kept: keep.length };
   }
 
@@ -263,7 +295,7 @@
   function needsPush() {
     if (!session || !session.remaining.length) return false;
     const want = session.remaining;
-    const ours = windowUris().filter((u) => u && session.seen.has(u));
+    const ours = ownUris();
     // For a moment after a track change the client leaves the track it just
     // started at the head of the window. That is not a broken order, and a write
     // during that moment is dropped, so ignore it.
@@ -287,7 +319,8 @@
   async function confirm(pushed, budgetMs) {
     const want = pushed.mine;
     if (!want.length) return { ok: false, why: "empty" };
-    const floor = Math.max(1, Math.min(want.length, 40) - 1);
+    const room = Math.max(1, WINDOW - pushed.kept);
+    const floor = Math.max(1, Math.min(want.length, room, 40) - 1);
     const deadline = performance.now() + budgetMs;
     let diag = { ok: false, why: "no-head", at: -1, avail: 0, win: 0 };
     while (performance.now() < deadline) {
@@ -323,6 +356,8 @@
 
   async function writeWindow(attempts, allowRemote) {
     if (!session || !session.remaining.length) return false;
+    const my = gen;
+    const mySession = session; // identity, not just truthiness, across the awaits
     const started = performance.now();
     let diag = null;
     for (let a = 0; a < attempts; a++) {
@@ -350,9 +385,9 @@
         diag = { ok: false, why: "no-client" };
         continue;
       }
-      const mine = gen;
-      if (!session || mine !== gen) return false; // superseded during an await
+      if (my !== gen || session !== mySession) return false; // superseded during an await
       const pushed = buildWindow(handle, queue);
+      lastWriteAt = Date.now(); // a real write just started; used by clear detection
       try {
         // Never let the client's promise gate the write chain: it can stay pending
         // through a track transition. The confirmation read is the real check.
@@ -368,9 +403,9 @@
         diag = { ok: false, why: "throw", msg: String(e) };
         continue;
       }
-      if (mine !== gen || !session) return false; // superseded mid-write
+      if (my !== gen || session !== mySession) return false; // superseded mid-write
       diag = await confirm(pushed, 900);
-      if (diag.ok && mine === gen && session) {
+      if (diag.ok && my === gen && session === mySession) {
         timing.write = Math.round(performance.now() - started);
         timing.pushed = pushed.mine.length;
         timing.kept = pushed.kept;
@@ -380,6 +415,7 @@
         failCount = 0;
         nextPushAt = 0;
         snapshot = windowUris();
+        lastWriteAt = Date.now();
         note("write", {
           pushed: pushed.mine.length,
           kept: pushed.kept,
@@ -397,6 +433,7 @@
     // Back off instead of hammering a client that is mid-transition: each retry is
     // a full window rewrite, and a rewrite loop is what desyncs it.
     failCount += 1;
+    lastFailAt = Date.now();
     nextPushAt = Date.now() + Math.min(60000, 4000 * failCount);
     note("write-failed", {
       ms: timing.lastWrite,
@@ -416,8 +453,8 @@
     const client = queueHandle()?._client;
     if (!queue || !client) return false;
     const next = queue.nextTracks || [];
+    if (!next.some(isStamped)) return true; // nothing of ours to clear
     const keep = foreignItems(queue);
-    if (keep.length === next.length) return true; // nothing of ours to clear
     try {
       await Promise.race([
         Promise.resolve(
@@ -451,20 +488,20 @@
     if (!force && !localIsActive()) return false;
     const why = force ? "force" : needsPush();
     if (!why) return false;
+    const ours = ownUris().length;
+    // An empty window is either the user's "Clear queue" or another context taking
+    // over. Refilling it is the loop that was rejected: only an explicit force
+    // (start / resume) may write into a window with none of our entries.
+    if (!force && ours === 0) return false;
     // A write issued while the client is switching tracks is dropped or, worse,
     // merged behind the old window, so normally wait for a quiet moment. Holding
     // the skip key offers no quiet moment at all, and a drained window hands the
     // next track to the context — that is worse than a write that has to retry.
-    const ours = windowUris().filter((u) => u && session.seen.has(u)).length;
-    const critical = ours <= 12 && session.remaining.length > ours;
+    const critical = ours > 0 && ours <= 12 && session.remaining.length > ours;
     if (!force && !critical && Date.now() - lastChangeAt < QUIET_MS) return false;
     if (!force && !critical && Date.now() < nextPushAt) return false;
     if (why !== "force") {
-      note("push", {
-        why,
-        ours: windowUris().filter((u) => u && session.seen.has(u)).length,
-        left: session.remaining.length,
-      });
+      note("push", { why, ours, left: session.remaining.length });
     }
     return writeWindow(2, false);
   }
@@ -559,16 +596,13 @@
       log("manual queue add is playing, permutation intact");
       return scheduleEnsure();
     }
-    const ctxNow = Spicetify.Platform.PlayerAPI.getState?.()?.context?.uri || null;
+    const ctxNow = Spicetify.Platform?.PlayerAPI?.getState?.()?.context?.uri || null;
     if (session.baseCtx && ctxNow && ctxNow !== session.baseCtx) {
       return finish("context changed");
     }
-    // Same context, nothing of ours left queued: the window ran dry and the client
-    // fell back to context order. Rebuild rather than abandoning the permutation.
-    if (!windowUris().some((u) => u && session.seen.has(u)) && session.remaining.length) {
-      log("window ran dry, re-arming");
-      return scheduleEnsure(true);
-    }
+    // Nothing of ours is queued and the context is unchanged: the user cleared the
+    // queue. That ends the session; it is not a hole to refill with the same
+    // permutation (that loop is what "queue cleared" was supposed to stop).
     finish("left the shuffled context");
   }
 
@@ -578,8 +612,40 @@
       log(isRemote ? "another device took playback, holding the queue" : "playback is local, re-arming");
     }
     remote = isRemote;
-    if (!session || isRemote) return;
+    if (!session || isRemote || starting) return;
+    if (userClearedQueue()) {
+      finish("queue cleared by hand");
+      return;
+    }
+    // A suspected clear must not be undone by the same pass that suspected it.
+    if (emptyPolls > 0) return;
     ensureWindow().catch((e) => log("top-up failed", e));
+  }
+
+  // "Clear queue" is an instruction, not a hole to refill. If every entry of ours
+  // is gone while the permutation still has tracks, and we have not written
+  // anything for a couple of seconds, the user cleared it: end the session rather
+  // than putting the whole window back. Two consecutive quiet polls, so a write
+  // in flight (or our own clear immediately before a push) cannot trip it.
+  let emptyPolls = 0;
+  function userClearedQueue() {
+    if (!session || !session.remaining.length) return false;
+    // A window that emptied while our own writes were failing is our fault, not the
+    // user's: do not end the session over a drain, and give the client time to
+    // settle before concluding anything.
+    if (Date.now() - lastFailAt < 8000) {
+      emptyPolls = 0;
+      return false;
+    }
+    if (Date.now() - lastWriteAt < 2500) {
+      emptyPolls = 0;
+      return false;
+    }
+    if (ownUris().length > 0) {
+      emptyPolls = 0;
+      return false;
+    }
+    return ++emptyPolls >= 2;
   }
 
   /* ------------------------------------------------------------- persistence */
@@ -591,7 +657,7 @@
     try {
       if (!session) {
         if (typeof Spicetify.LocalStorage.remove === "function") Spicetify.LocalStorage.remove(STORE);
-        else Spicetify.LocalStorage.set(STORE, null);
+        else Spicetify.LocalStorage.set(STORE, "");
         return;
       }
       Spicetify.LocalStorage.set(
@@ -636,21 +702,29 @@
   // this the old permutation keeps playing inside whatever the user starts next.
   async function dropOursNow() {
     if (!localIsActive()) return false;
-    const queue = queueState();
-    const client = queueHandle()?._client;
-    if (!queue || !client) return false;
-    const next = queue.nextTracks || [];
-    if (!next.some(isStamped)) return false;
-    const keep = next.filter((t) => !isStamped(t) && uriOf(t));
-    try {
-      await Promise.race([
-        Promise.resolve(
-          client.setQueue({ nextTracks: keep, prevTracks: queue.prevTracks, queueRevision: queue.queueRevision }),
-        ).catch(() => {}),
-        sleep(800),
-      ]);
-    } catch {}
-    return true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const queue = queueState();
+      const client = queueHandle()?._client;
+      if (!queue || !client) return false;
+      const next = queue.nextTracks || [];
+      if (!next.some(isStamped)) return true; // already clean
+      const keep = next.filter((t) => !isStamped(t) && uriOf(t));
+      try {
+        await Promise.race([
+          Promise.resolve(
+            client.setQueue({ nextTracks: keep, prevTracks: queue.prevTracks, queueRevision: queue.queueRevision }),
+          ).catch(() => {}),
+          sleep(800),
+        ]);
+      } catch {}
+      for (let i = 0; i < 8; i++) {
+        if (!(queueState()?.nextTracks || []).some(isStamped)) return true;
+        await sleep(100);
+      }
+      await sleep(400); // a drop issued mid-transition gets one more go
+    }
+    note("drop-failed", { win: windowUris().length });
+    return false;
   }
 
   function finish(reason) {
@@ -659,7 +733,14 @@
     note("finish", { reason, cur: Spicetify.Player.data?.item?.uri });
     const my = gen;
     session = null;
+    starting = false;
+    emptyPolls = 0;
+    snapshot = [];
     clearSettle();
+    if (timers.persist) {
+      clearTimeout(timers.persist);
+      timers.persist = null;
+    }
     persistNow();
     if (starting) return; // start() owns the queue until it settles
     runExclusive(async () => {
@@ -672,7 +753,13 @@
 
   async function start(ctxUri, label) {
     if (!ctxUri) return false;
+    if (starting) {
+      Spicetify.showNotification("Shuffle++: already starting");
+      return false;
+    }
     const my = ++gen;
+    emptyPolls = 0;
+    snapshot = [];
     const previous = session; // kept intact and stored until the new one commits
     starting = true;
     clearSettle();
@@ -716,9 +803,13 @@
         seen: new Set(uris),
         nonce: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
         pendingStart: true,
+        // What the replaced session actually had queued. Leftovers from it must not
+        // be preserved as manual adds, but its whole track list would also cover
+        // tracks the user queues by hand later, so only the queued head counts.
+        stale: previous ? new Set(previous.remaining.slice(0, WINDOW)) : null,
         // The player context is never changed by this extension, so a change means
         // the user started something else and the session is over.
-        baseCtx: Spicetify.Platform.PlayerAPI.getState?.()?.context?.uri || null,
+        baseCtx: Spicetify.Platform?.PlayerAPI?.getState?.()?.context?.uri || null,
       };
       persistNow();
       note("start", { ctx: ctxUri, label: label || ctxUri, tracks: uris.length });
@@ -733,8 +824,10 @@
       // another device. Clearing first is what makes the push a replace rather
       // than a merge, and both run inside the write chain so no tick interleaves.
       const head = session.remaining[0];
+      let touched = false; // did we already empty / rewrite the queue for this one?
       const attach = async () => {
         if (my !== gen || !session) return false;
+        touched = true;
         await clearWindow(true);
         if (my !== gen || !session) return false;
         let ok = await writeWindow(2, true);
@@ -749,10 +842,14 @@
       if (my !== gen || !session) return false;
       if (!landed) {
         log("giving up: queue never took the shuffled order");
-        session = previous;
+        // Once the old window has been touched it no longer matches `previous`, so
+        // restoring that session would leave its permutation out of step with the
+        // queue. Drop it instead of pretending it survived.
+        session = touched ? null : previous;
         persistNow();
         Spicetify.showNotification("Shuffle++: could not attach to the queue");
-        if (previous) ensureWindow(true).catch(() => {});
+        if (touched) runExclusive(() => dropOursNow()).catch(() => {});
+        else if (previous) ensureWindow(true).catch(() => {});
         return false;
       }
       // The write landing is not the same as playback starting: right after an app
@@ -760,6 +857,12 @@
       // Verify the head is playing, rebuild once, and only then admit success.
       let played = false;
       for (let attempt = 0; attempt < 2 && !played; attempt++) {
+        // If the head is already playing (a slow client, a long poll), advancing
+        // again would restart the track and count it twice.
+        if (Spicetify.Player.data?.item?.uri === head) {
+          played = true;
+          break;
+        }
         if (attempt) {
           await runExclusive(() => writeWindow(2, true));
           if (my !== gen || !session) return false;
@@ -774,8 +877,9 @@
       if (my !== gen || !session) return false;
       if (!played) {
         log("head never started playing");
-        session = previous;
+        session = null; // the queue already holds this session's window, not previous's
         persistNow();
+        runExclusive(() => dropOursNow()).catch(() => {});
         Spicetify.showNotification("Shuffle++: could not start playback");
         return false;
       }
@@ -794,7 +898,7 @@
       window.__shuffleppError = String((e && (e.stack || e)) || e);
       log("start failed", e);
       if (my === gen) {
-        session = previous;
+        session = null; // never restore a permutation the queue may no longer match
         persistNow();
         Spicetify.showNotification("Shuffle++: could not start");
       }
@@ -861,9 +965,14 @@
     // Only consume the playing track when this window really is ours. If the client
     // restored a context track instead, everything above it in the permutation is
     // still unplayed and must not be dropped.
-    if (windowIsOurs && cur && seen.has(cur)) {
+    if (cur && seen.has(cur)) {
       const i = remaining.indexOf(cur);
-      if (i >= 0) remaining.splice(0, i + 1);
+      // ours: everything above it already played. Not ours: the client restored a
+      // context track and only that one has played, so drop just it.
+      if (i >= 0) {
+        if (windowIsOurs) remaining.splice(0, i + 1); // everything above it played
+        else remaining.splice(i, 1); // only the playing track is spent
+      }
     }
     if (!remaining.length) return false;
     session = {
@@ -873,13 +982,13 @@
       remaining,
       seen,
       pendingStart: false,
-      baseCtx: Spicetify.Platform.PlayerAPI.getState?.()?.context?.uri || null,
+      baseCtx: Spicetify.Platform?.PlayerAPI?.getState?.()?.context?.uri || null,
     };
     snapshot = windowUris();
     log(`resumed "${s.label}", ${remaining.length} tracks left`);
     persistNow();
     remote = !localIsActive();
-    ensureWindow().catch((e) => log("resume push failed", e));
+    ensureWindow(true).catch((e) => log("resume push failed", e));
     return true;
   }
 
@@ -888,19 +997,29 @@
   function currentContext() {
     return (
       Spicetify.Player.data?.context?.uri ||
-      Spicetify.Platform.PlayerAPI.getState?.()?.context?.uri ||
+      Spicetify.Platform?.PlayerAPI?.getState?.()?.context?.uri ||
       null
     );
   }
 
   function dispose() {
     try {
+      gen++; // anything in flight for the old instance now sees a new generation
+      session = null;
+      starting = false;
+      emptyPolls = 0;
       if (timers.tick) clearInterval(timers.tick);
       clearSettle();
       if (timers.resume) clearTimeout(timers.resume);
       if (timers.persist) clearTimeout(timers.persist);
       timers.tick = timers.resume = timers.persist = null;
       Spicetify.Player.removeEventListener("songchange", onSongChange);
+      for (const item of menuItems) {
+        try {
+          item?.deregister?.();
+        } catch {}
+      }
+      menuItems.length = 0;
     } catch (e) {
       log("dispose failed", e);
     }
@@ -910,14 +1029,10 @@
   function wire() {
     // A previous evaluation of this file (Spicetify re-injecting it) has to be torn
     // down, or two instances end up writing the same queue window.
-    if (window.__shuffleppWired) {
-      try {
-        window.__shufflepp?.dispose?.();
-      } catch {}
-    }
     const ok = (what, fn) => {
       try {
-        fn();
+        const item = fn();
+        if (item) menuItems.push(item);
         return true;
       } catch (e) {
         log(`could not register ${what}`, e);
@@ -973,7 +1088,7 @@
         () => start("spotify:collection:tracks", "Liked Songs"),
         (uris) =>
           uris.length === 1 &&
-          Spicetify.Platform.History.location.pathname === "/collection/tracks" &&
+          Spicetify.Platform?.History?.location?.pathname === "/collection/tracks" &&
           uriType(uris[0]) === Spicetify.URI?.Type?.TRACK,
         "heart-active",
       ).register(),
@@ -984,6 +1099,11 @@
   }
 
   function init() {
+    // Tear the previous evaluation down *before* this object replaces it, or the
+    // old instance keeps its listener and interval and two engines write one queue.
+    try {
+      window.__shufflepp?.dispose?.();
+    } catch {}
     window.__shufflepp = {
       start,
       stop,
