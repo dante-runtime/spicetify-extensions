@@ -41,14 +41,27 @@ function install() {
     return item.uri || (item.contextTrack && item.contextTrack.uri) || null;
   }
 
+  // Shuffle++ fills the window with client queue entries of its own, marked by
+  // a uid prefix. A manual add has to land in front of that block, otherwise it
+  // is spliced past the client's ~80-entry cap and never plays.
+  const isShuffleEntry = (t) =>
+    window.__shufflepp?.isOurs
+      ? window.__shufflepp.isOurs(t)
+      : String(t?.contextTrack?.uid ?? "").startsWith("spp");
+
   function buildPush(items) {
     const q = handle._queue;
     if (!q) return null;
     const uris = (items || []).map(uriOf).filter(Boolean);
     if (!uris.length) return null;
     const next = (q.nextTracks || []).slice();
+    const shuffledAt = next.findIndex(isShuffleEntry);
     let at = -1;
-    for (let i = 0; i < next.length; i++) if (next[i].provider === "queue") at = i;
+    if (shuffledAt >= 0) {
+      at = shuffledAt - 1; // insert directly before the shuffled block
+    } else {
+      for (let i = 0; i < next.length; i++) if (next[i].provider === "queue") at = i;
+    }
     const added = uris.map((u) => handle.createQueueItem({ uri: u }, true));
     next.splice(at + 1, 0, ...added);
     return {
